@@ -85,29 +85,59 @@ pub(crate) fn at_start(dir: &Path) -> Result<Option<Choice>, ()> {
     for_process(dir, stamp.as_deref())
 }
 
+fn line(c: &Choice) -> String {
+    let mode = match c.story {
+        Some(true) => "story",
+        Some(false) => "free",
+        None => "any",
+    };
+    format!("{} {} {mode}", c.address, c.fingerprint)
+}
+
+const PENDING: &str = "launch-join.pending";
+
+/// The choice was joined, refused or given up on: a later reload of this
+/// process takes the normal path.
+pub(crate) fn handled(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(PENDING));
+}
+
 // Only a successfully consumed request lets an absent file mean normal reload.
+// Until the menu has handled it, the choice is kept for this process: a
+// reload (a startup update) before then gets it back instead of autojoin.
 fn for_process(dir: &Path, stamp: Option<&str>) -> Result<Option<Choice>, ()> {
     use std::fs;
     use std::io::Write;
     let marker = dir.join("launch-join.used");
+    let pending = dir.join(PENDING);
     let choice = take(dir);
     if let Ok(None) = choice {
         let stamp = stamp.ok_or(())?;
         let meta = marker.symlink_metadata().map_err(|_| ())?;
-        return if meta.is_file()
+        if !(meta.is_file()
             && meta.len() == stamp.len() as u64
-            && fs::read_to_string(marker).as_deref().ok() == Some(stamp)
+            && fs::read_to_string(marker).as_deref().ok() == Some(stamp))
         {
-            Ok(None)
-        } else {
-            Err(())
+            return Err(());
+        }
+        return match fs::read_to_string(&pending) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(text) => match text.split_once('\n') {
+                Some((owner, row)) if owner == stamp => parse(row).map(Some).ok_or(()),
+                _ => Err(()),
+            },
+            Err(_) => Err(()),
         };
     }
     let _ = fs::remove_file(&marker);
+    let _ = fs::remove_file(&pending);
     let choice = choice?;
     if let Some(stamp) = stamp {
         let mut file = fs::File::create_new(marker).map_err(|_| ())?;
         file.write_all(stamp.as_bytes()).map_err(|_| ())?;
+        if let Some(c) = &choice {
+            fs::write(&pending, format!("{stamp}\n{}", line(c))).map_err(|_| ())?;
+        }
     }
     Ok(choice)
 }
@@ -127,6 +157,10 @@ mod tests {
         std::fs::write(&file, &text).unwrap();
         assert_eq!(for_process(&dir, stamp), Ok(parse(&text)));
         assert!(!file.exists());
+        // A reload before the menu handled it gets the same choice back.
+        assert_eq!(for_process(&dir, stamp), Ok(parse(&text)));
+        assert_eq!(for_process(&dir, Some("32:1:3")), Err(()));
+        handled(&dir);
         assert_eq!(for_process(&dir, stamp), Ok(None));
         assert_eq!(for_process(&dir, Some("32:1:3")), Err(()));
         assert_eq!(for_process(&dir, None), Err(()));

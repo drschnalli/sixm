@@ -871,6 +871,7 @@ pub fn tick(m: &Mod) {
                     && let Some(choice) = with(|s| s.launch.take())
                     && let Some(i) = launch_row(&servers, &choice)
                 {
+                    crate::launch::handled(&m.data_dir());
                     set_open(m, true);
                     let name = net::name(m);
                     if with(|s| s.prepare_launch(i, &servers[i], &name)) {
@@ -878,6 +879,7 @@ pub fn tick(m: &Mod) {
                     }
                     return;
                 }
+                crate::launch::handled(&m.data_dir());
                 m.log("menu: launcher selection unavailable, opening the browser");
             }
             set_open_for_name(m, true);
