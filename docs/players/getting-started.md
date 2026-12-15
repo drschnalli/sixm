@@ -51,6 +51,11 @@ by the address and fingerprint, separated by a space. An address alone
 doesn't verify the server. Only join servers you trust. Read
 [what you share](privacy.md) before you join.
 
+**Server on another PC in your home?** Its internet address alone no
+longer finds it there, because anyone on your network could answer in its
+place. Pick it in the list, use its invite code, give its fingerprint with
+the address, or use its address in your home network instead.
+
 ## Joining from a launcher
 
 A launcher can ask SixM to choose one public listing on the next start.
@@ -75,6 +80,7 @@ must be enabled. It checks a fresh list for exactly one match and uses the
 usual Join action. The game may still ask for a mode switch, name or sign-in.
 No request grants permission to share a profile. No saved mode or autojoin
 preference is changed by the request.
+
 
 ## Connected but alone?
 

@@ -31,6 +31,7 @@ mod outbox;
 pub mod portmap;
 pub mod socket;
 pub mod proto;
+pub mod same_build;
 pub mod world;
 pub mod server;
 pub mod update;
@@ -167,6 +168,43 @@ mod tests {
         // Cached chat needs no fetch. It still gets the notice.
         let cached = join(&warn, None);
         assert!(event(&cached, |e| matches!(e, Event::Notice(t) if t.starts_with("Your SixM"))).is_some());
+    }
+
+    /// A server set to its own build lets in that one only, says which in
+    /// the refusal (for the game to change to it) and in the welcome (for
+    /// the game to stay on it). One not set so says nothing of the kind.
+    #[test]
+    fn a_server_for_its_own_build_lets_in_no_other() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let start = |same| {
+            let opts = server::ServerOptions {
+                bind: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                builds: server::BuildPolicy { same, ..Default::default() },
+                ..Default::default()
+            };
+            rt.block_on(server::start(opts, |_| {})).unwrap()
+        };
+        let join = |s: &server::Server, build| Client::connect_build(&s.addr.to_string(), "test", Identity::generate().unwrap(), None, build).unwrap();
+        let strict = start(true);
+        let own = join(&strict, Some(BUILD));
+        assert_eq!(wait_for(&own, |v| v.id.is_some()).same_build, Some(BUILD));
+        // Newer, older and unnamed builds alike: each is told the server's.
+        for build in [Some(BUILD + 1), Some(BUILD - 1), None] {
+            let other = join(&strict, build);
+            let reason = event(&other, |e| matches!(e, Event::Refused(_))).map(|e| match e {
+                Event::Refused(reason) => reason,
+                _ => unreachable!(),
+            });
+            let reason = reason.unwrap_or_else(|| panic!("build {build:?} was not refused"));
+            assert_eq!(same_build::wanted(&reason), Some(BUILD), "{reason}");
+            assert_eq!(reason, same_build::refusal(BUILD, build));
+        }
+        assert_eq!(strict.players().len(), 1, "only the game on the server's build is in");
+        let open = start(false);
+        for build in [Some(BUILD + 1), Some(BUILD), Some(BUILD - 1), None] {
+            let any = join(&open, build);
+            assert_eq!(wait_for(&any, |v| v.id.is_some()).same_build, None);
+        }
     }
 
     /// Two clients join one server, see each other, ping each other and
@@ -907,6 +945,17 @@ mod tests {
         let v = wait_for(&bad, |v| v.status.starts_with("not connected"));
         assert!(v.id.is_none() && v.status.starts_with("not connected"), "another certificate was refused: {}", v.status);
         drop((good, bad, server));
+    }
+
+    /// Joined by address alone, a game still knows which server it is on:
+    /// the fingerprint of the certificate it was shown.
+    #[test]
+    fn a_join_names_the_server_it_reached() {
+        let (_rt, server, addr) = serve();
+        let c = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
+        let v = wait_for(&c, |v| v.id.is_some());
+        assert_eq!(v.server.as_deref(), Some(server.fingerprint.as_str()));
+        drop((c, server));
     }
 
     /// Away for a moment (sixm reloading), then back with the same key: the
@@ -1704,6 +1753,67 @@ mod tests {
         sample(PlayerState{seq:4,pos:[2.,0.,0.],..driver});
         b.take(car.id);
         assert_eq!(wait_for(&c,|v|v.objects[&car.id].owner==bid).objects[&car.id].owner,bid);
+    }
+
+    #[test]
+    fn wanted_stars_only_reach_other_seats_in_the_same_shared_vehicle() {
+        let (_rt, server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (driver, rider, nearby) = (join("driver"), join("rider"), join("nearby"));
+        let a = wait_for(&driver, |v| v.players.len() == 2).id.unwrap();
+        let b = id_of(&rider);
+        let c = id_of(&nearby);
+        assert_ne!(driver.view().mod_bits & world::SHARED_WANTED, 0);
+        driver.spawn_object(ObjectKind::Vehicle, 99, [0.; 3], 0.);
+        nearby.spawn_object(ObjectKind::Vehicle, 99, [1., 0., 0.], 0.);
+        let cars = wait_for(&rider, |v| v.objects.len() == 2).objects;
+        let car_of = |owner| cars.values().find(|o| o.owner == owner).unwrap().id;
+        let car = car_of(a);
+        let other = car_of(c);
+        let driving = PlayerState {
+            seq: 1, health: 100, seat: -1, vehicle: 99, seat_parent: car,
+            flags: flags::DRIVER | flags::IN_VEHICLE, ..Default::default()
+        };
+        driver.send_state(driving);
+        rider.send_state(PlayerState { seat: 0, flags: flags::IN_VEHICLE, ..driving });
+        nearby.send_state(PlayerState { seat_parent: other, ..driving });
+        let h = server.handle();
+        until(|| h.seat(a) == Some(Some((car, true))) && h.seat(b) == Some(Some((car, false)))
+            && h.seat(c) == Some(Some((other, true))));
+        // Reliable messages from a given connection are processed in order.
+        // The extra spawn lets us wait until both reports reached the server.
+        driver.report_wanted(car, 3);
+        driver.spawn_object(ObjectKind::Vehicle, 100, [0.; 3], 0.);
+        nearby.report_wanted(car, 6);
+        nearby.spawn_object(ObjectKind::Vehicle, 101, [0.; 3], 0.);
+        assert_eq!(wait_for(&rider, |v| v.objects.len() == 4).objects.len(), 4);
+        rider.report_wanted(car, 0);
+        let v = wait_for(&rider, |v| v.shared_wanted.is_some());
+        assert_eq!(v.shared_wanted.map(|(o, from, n, _)| (o, from, n)), Some((car, a, 3)));
+        assert!(nearby.view().shared_wanted.is_none());
+        assert!(driver.view().shared_wanted.is_none());
+        // A passenger can also pass a higher level to the driver.
+        rider.report_wanted(car, 4);
+        rider.spawn_object(ObjectKind::Vehicle, 102, [0.; 3], 0.);
+        assert_eq!(wait_for(&driver, |v| v.objects.len() == 5).objects.len(), 5);
+        driver.report_wanted(car, 3);
+        let v = wait_for(&driver, |v| v.shared_wanted.is_some());
+        assert_eq!(v.shared_wanted.map(|(o, from, n, _)| (o, from, n)), Some((car, b, 4)));
+    }
+
+    #[test]
+    fn a_server_with_wanted_off_welcomes_without_shared_wanted() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, wanted: false, ..Default::default() };
+        let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
+        let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
+        let v = wait_for(&c, |v| v.id.is_some());
+        assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
+        assert_eq!(v.mod_bits, world::COMPACT_POSE | world::COMPACT_STATE, "the other features stay");
+        // The default server takes it up.
+        let (_rt, _on, addr) = serve();
+        let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
+        assert_ne!(wait_for(&c, |v| v.id.is_some()).mod_bits & world::SHARED_WANTED, 0);
     }
 
     #[test]
