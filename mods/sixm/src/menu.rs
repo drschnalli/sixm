@@ -149,6 +149,7 @@ const STORY: Tone = Tone::Rgb(190, 140, 255);
 
 #[derive(Default)]
 struct State {
+    launch: Option<crate::launch::Choice>,
     open: bool,
     rebinds: bool,
     settings_controls: bool,
@@ -431,6 +432,7 @@ fn set_open(m: &Mod, open: bool) {
             s.settings_note = None;
         }
         s.offered = true;
+        s.launch = None;
         s.confirm = None;
         if !open {
             s.setup = None;
@@ -803,6 +805,20 @@ fn reopen(m: &Mod) {
     }
 }
 
+pub(crate) fn launch(choice: crate::launch::Choice) {
+    with(|s| s.launch = Some(choice));
+}
+
+fn launch_row(servers: &[Listed], choice: &crate::launch::Choice) -> Option<usize> {
+    let mut matches = servers.iter().enumerate().filter(|(_, s)| {
+        s.join == choice.address
+            && s.listing.fingerprint.eq_ignore_ascii_case(&choice.fingerprint)
+            && mode(&s.listing.name).0 == choice.story
+    });
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
 pub fn tick(m: &Mod) {
     // Start the hidden helper while the game is loading, not on F8. It has
     // no focus or visible pane until a directory snapshot is ready to show.
@@ -825,6 +841,37 @@ pub fn tick(m: &Mod) {
             && world::screen_faded_in(m)
             && larp_mod_api::game::player_ped(m).is_some()
         {
+            if with(|s| s.launch.is_some()) && !console::is_open()
+                && !keys::pressed(m, keys::Action::Menu) && !keys::pressed(m, keys::Action::Back)
+                && !m.key_pressed(vk::ESCAPE)
+            {
+                if crate::update::hold_autojoin(m) {
+                    return;
+                }
+                if with(|s| s.read.is_none()) {
+                    browse::refresh(m);
+                    with(|s| s.read = Some(Instant::now()));
+                    return;
+                }
+                let (servers, reading, error) = browse::now();
+                if reading && with(|s| s.read.is_some_and(|at| at.elapsed() < REFRESH)) {
+                    return;
+                }
+                let servers = sorted(servers, story::active(m));
+                if !reading && error.is_none()
+                    && let Some(choice) = with(|s| s.launch.take())
+                    && let Some(i) = launch_row(&servers, &choice)
+                {
+                    set_open(m, true);
+                    with(|s| {
+                        s.at = i;
+                        s.chosen = Some(servers[i].key.clone());
+                    });
+                    choose(m, &servers[i]);
+                    return;
+                }
+                m.log("menu: launcher selection unavailable, opening the browser");
+            }
             set_open_for_name(m, true);
         }
     }
@@ -1785,6 +1832,29 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_requires_one_row_with_the_selected_mode_address_and_pin() {
+        let mut free = listed("free roam");
+        free.listing.fingerprint = "ab".repeat(32);
+        let mut story = free.clone();
+        story.listing.name = "Test (story mode)".into();
+        let mut choice = crate::launch::Choice {
+            address: free.join.clone(),
+            fingerprint: free.listing.fingerprint.clone(),
+            story: Some(false),
+        };
+        let rows = [story, free.clone()];
+        assert_eq!(launch_row(&rows, &choice), Some(1));
+        assert_eq!(launch_row(&[free.clone(), free], &choice), None);
+        choice.story = Some(true);
+        assert_eq!(launch_row(&rows, &choice), Some(0));
+        choice.address.push('0');
+        assert_eq!(launch_row(&rows, &choice), None);
+        choice.address.pop();
+        choice.fingerprint = "cd".repeat(32);
+        assert_eq!(launch_row(&rows, &choice), None);
+    }
 
     #[test]
     fn a_fluxer_sign_in_joins_only_the_server_it_was_for() {
