@@ -459,13 +459,15 @@ pub fn hide(m: &Mod) {
 /// The mode a split server's entry is for (`true`: story), and its name
 /// without that.
 fn mode(name: &str) -> (Option<bool>, &str) {
-    if let Some(n) = name.strip_suffix(" (story mode)") {
-        (Some(true), n)
-    } else if let Some(n) = name.strip_suffix(" (free roam)") {
-        (Some(false), n)
-    } else {
-        (None, name)
+    if let Some((base, suffix)) = name.rsplit_once(" (") {
+        if suffix.eq_ignore_ascii_case("story mode)") {
+            return (Some(true), base);
+        }
+        if suffix.eq_ignore_ascii_case("free roam)") {
+            return (Some(false), base);
+        }
     }
+    (None, name)
 }
 
 /// Servers that can be joined first, those for the mode we are in before
@@ -1835,10 +1837,10 @@ mod tests {
 
     #[test]
     fn launch_requires_one_row_with_the_selected_mode_address_and_pin() {
-        let mut free = listed("free roam");
+        let mut free = listed("Free Roam");
         free.listing.fingerprint = "ab".repeat(32);
         let mut story = free.clone();
-        story.listing.name = "Test (story mode)".into();
+        story.listing.name = "Test (Story Mode)".into();
         let mut choice = crate::launch::Choice {
             address: free.join.clone(),
             fingerprint: free.listing.fingerprint.clone(),
