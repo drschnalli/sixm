@@ -63,11 +63,14 @@ Write one short line (at most 512 bytes) with three space-separated fields:
 `<join address with port> <64 hex fingerprint> <free|story|any>`.
 Copy the address and certificate fingerprint from the same directory entry.
 Use `free` for a name ending in ` (free roam)`, `story` for ` (story mode)`,
-and `any` only for an entry without either suffix. It is not a wildcard.
+and `any` only for an entry without either suffix. Suffixes ignore ASCII case. It is not a wildcard.
 
 SixM consumes the file at load. A reload into an existing connection takes
 priority. A missing, invalid or expired request (over 15 minutes old)
-doesn't fall back to another remembered server. The normal startup browser
+doesn't fall back to another remembered server on initial load. After a valid
+request is consumed, later reloads in the same process without a new request
+honor the usual autojoin setting. A new player confirms a name in SixM before
+joining the selected row. The normal startup browser
 must be enabled. It checks a fresh list for exactly one match and uses the
 usual Join action. The game may still ask for a mode switch, name or sign-in.
 No request grants permission to share a profile. No saved mode or autojoin

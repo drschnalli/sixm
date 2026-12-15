@@ -600,12 +600,12 @@ pub fn rejoin(m: &Mod) {
     let _ = std::fs::remove_file(&path);
     let reload = fresh && note.as_ref().is_some_and(|a| !a.is_empty());
     if std::env::var("SIXM_LAUNCH_JOIN").as_deref() == Ok("1") {
-        match crate::launch::take(&m.data_dir()) {
+        match crate::launch::at_start(&m.data_dir()) {
             Ok(Some(choice)) if !reload => {
                 crate::menu::launch(choice);
                 return;
             }
-            Ok(None) | Err(()) if !reload => {
+            Err(()) if !reload => {
                 m.log("menu: invalid or expired launcher selection");
                 return;
             }

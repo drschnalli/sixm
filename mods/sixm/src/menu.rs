@@ -137,6 +137,8 @@ struct Join {
 }
 
 struct Setup {
+    // Startup naming stays mandatory. Drop the pending row if setup is cancelled.
+    launcher: Option<Listed>,
     /// A specific server after a refusal, or none for startup setup.
     server: Option<Listed>,
     input: String,
@@ -247,10 +249,24 @@ impl State {
         self.confirm = None;
     }
 
+    fn prepare_launch(&mut self, index: usize, server: &Listed, name: &str) -> bool {
+        self.at = index;
+        self.chosen = Some(server.key.clone());
+        if !unset_name(name) {
+            return true;
+        }
+        self.clear_for_name_setup();
+        if let Some(setup) = &mut self.setup {
+            setup.launcher = Some(server.clone());
+        }
+        false
+    }
+
     fn clear_for_name_setup(&mut self) {
         self.joining = None;
         self.refusal = None;
         self.setup = Some(Setup {
+            launcher: None,
             server: None,
             input: String::new(),
             cursor: 0,
@@ -456,19 +472,7 @@ pub fn hide(m: &Mod) {
     }
 }
 
-/// The mode a split server's entry is for (`true`: story), and its name
-/// without that.
-fn mode(name: &str) -> (Option<bool>, &str) {
-    if let Some((base, suffix)) = name.rsplit_once(" (") {
-        if suffix.eq_ignore_ascii_case("story mode)") {
-            return (Some(true), base);
-        }
-        if suffix.eq_ignore_ascii_case("free roam)") {
-            return (Some(false), base);
-        }
-    }
-    (None, name)
-}
+use crate::ui::list::mode;
 
 /// Servers that can be joined first, those for the mode we are in before
 /// the others (so the one highlighted at first is not a switch), then the
@@ -573,11 +577,14 @@ fn submit_name(m: &Mod, input: &str) {
         m.log(&format!("menu: could not save character name: {e}"));
         Some("Could not save that name on this PC.")
     } else {
-        if let Some(server) = server {
+        let pending = with(|s| s.setup.take().and_then(|setup| setup.launcher));
+        if let Some(row) = pending {
+            // Keep the normal mode switch, protocol and profile-sharing checks.
+            choose(m, &row);
+        } else if let Some(server) = server {
             begin_join(m, &server);
         } else {
             with(|s| {
-                s.setup = None;
                 s.note = Some(("Name saved. Pick Online or Story Mode.".into(), Tone::Good));
             });
         }
@@ -865,11 +872,10 @@ pub fn tick(m: &Mod) {
                     && let Some(i) = launch_row(&servers, &choice)
                 {
                     set_open(m, true);
-                    with(|s| {
-                        s.at = i;
-                        s.chosen = Some(servers[i].key.clone());
-                    });
-                    choose(m, &servers[i]);
+                    let name = net::name(m);
+                    if with(|s| s.prepare_launch(i, &servers[i], &name)) {
+                        choose(m, &servers[i]);
+                    }
                     return;
                 }
                 m.log("menu: launcher selection unavailable, opening the browser");
@@ -1501,6 +1507,7 @@ fn set_setup(m: &Mod, server: Option<&Listed>, note: Option<&'static str>) {
     with(|s| {
         s.note = None;
         s.setup = Some(Setup {
+            launcher: None,
             server: server.cloned(),
             cursor: input.len(),
             input,
@@ -1529,33 +1536,8 @@ fn setup_tick(m: &Mod) {
         });
     }
     if keys::pressed(m,keys::Action::Accept) {
-        if let Some((server, input)) = with(|s| {
-            s.setup
-                .as_ref()
-                .map(|e| (e.server.clone(), e.input.trim().to_owned()))
-        }) {
-            let note = if !valid_name(&input) {
-                Some(name_note(&input))
-            } else if let Err(e) = net::set_name(m, &input) {
-                m.log(&format!("menu: could not save character name: {e}"));
-                Some("Could not save that name on this PC.")
-            } else {
-                if let Some(server) = server {
-                    begin_join(m, &server);
-                } else {
-                    with(|s| {
-                        s.setup = None;
-                        s.note =
-                            Some(("Name saved. Pick Online or Story Mode.".into(), Tone::Good));
-                    });
-                }
-                return;
-            };
-            with(|s| {
-                if let Some(e) = s.setup.as_mut() {
-                    e.note = note;
-                }
-            });
+        if let Some(input) = with(|s| s.setup.as_ref().map(|e| e.input.clone())) {
+            submit_name(m, &input);
         }
     }
     let Some((entry, input, cursor, note)) = with(|s| {
@@ -1836,6 +1818,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launcher_waits_for_a_name_even_on_untagged_servers() {
+        let mut row = listed("Free Roam");
+        row.listing.tags.clear();
+        row.listing.fingerprint = "ab".repeat(32);
+        for name in ["", "player", "UNNAMED"] {
+            let mut s = State::default();
+            assert!(!s.prepare_launch(2, &row, name));
+            assert_eq!(s.at, 2);
+            assert_eq!(s.chosen.as_ref(), Some(&row.key));
+            let setup = s.setup.take().unwrap();
+            assert!(setup.server.is_none());
+            let pending = setup.launcher.unwrap();
+            assert_eq!(pending.join, row.join);
+            assert_eq!(pending.listing.fingerprint, row.listing.fingerprint);
+            assert_eq!(mode(&pending.listing.name).0, Some(false));
+        }
+        let mut s = State::default();
+        assert!(s.prepare_launch(2, &row, "Pilot"));
+        assert!(s.setup.is_none());
+    }
+
+    #[test]
     fn launch_requires_one_row_with_the_selected_mode_address_and_pin() {
         let mut free = listed("Free Roam");
         free.listing.fingerprint = "ab".repeat(32);
@@ -1916,6 +1920,7 @@ mod tests {
     #[test]
     fn typing_edits_setup_field_without_accepting_controls_or_unicode() {
         let mut field = Setup {
+            launcher: None,
             server: Some(listed("story mode")),
             input: String::new(),
             cursor: 0,

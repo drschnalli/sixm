@@ -48,9 +48,103 @@ pub(crate) fn take(dir: &Path) -> Result<Option<Choice>, ()> {
     parse(&text).map(Some).ok_or(())
 }
 
+// A DLL reload loses Rust statics. Wine can reuse the same PID on the next launch.
+#[cfg(windows)]
+fn process_stamp() -> Option<String> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the current process handle is valid and all outputs are distinct.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    (ok != 0 && (created.dwHighDateTime != 0 || created.dwLowDateTime != 0)).then(|| {
+        format!(
+            "{}:{}:{}",
+            std::process::id(),
+            created.dwHighDateTime,
+            created.dwLowDateTime
+        )
+    })
+}
+
+pub(crate) fn at_start(dir: &Path) -> Result<Option<Choice>, ()> {
+    #[cfg(windows)]
+    let stamp = process_stamp();
+    #[cfg(not(windows))]
+    let stamp: Option<String> = None;
+    for_process(dir, stamp.as_deref())
+}
+
+// Only a successfully consumed request lets an absent file mean normal reload.
+fn for_process(dir: &Path, stamp: Option<&str>) -> Result<Option<Choice>, ()> {
+    use std::fs;
+    use std::io::Write;
+    let marker = dir.join("launch-join.used");
+    let choice = take(dir);
+    if let Ok(None) = choice {
+        let stamp = stamp.ok_or(())?;
+        let meta = marker.symlink_metadata().map_err(|_| ())?;
+        return if meta.is_file()
+            && meta.len() == stamp.len() as u64
+            && fs::read_to_string(marker).as_deref().ok() == Some(stamp)
+        {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    let _ = fs::remove_file(&marker);
+    let choice = choice?;
+    if let Some(stamp) = stamp {
+        let mut file = fs::File::create_new(marker).map_err(|_| ())?;
+        file.write_all(stamp.as_bytes()).map_err(|_| ())?;
+    }
+    Ok(choice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_valid_take_allows_normal_reload_in_the_same_process() {
+        let dir = std::env::temp_dir().join(format!("sixm-reload-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("launch-join.txt");
+        let text = format!("target {} free", "ab".repeat(32));
+        let stamp = Some("32:1:2");
+        assert_eq!(for_process(&dir, stamp), Err(()));
+        std::fs::write(&file, &text).unwrap();
+        assert_eq!(for_process(&dir, stamp), Ok(parse(&text)));
+        assert!(!file.exists());
+        assert_eq!(for_process(&dir, stamp), Ok(None));
+        assert_eq!(for_process(&dir, Some("32:1:3")), Err(()));
+        assert_eq!(for_process(&dir, None), Err(()));
+        std::fs::write(&file, "bad").unwrap();
+        assert_eq!(for_process(&dir, stamp), Err(()));
+        assert_eq!(for_process(&dir, stamp), Err(()));
+        std::fs::write(&file, &text).unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(901);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        assert_eq!(for_process(&dir, stamp), Err(()));
+        assert_eq!(for_process(&dir, stamp), Err(()));
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn exact_pin_and_explicit_mode() {
