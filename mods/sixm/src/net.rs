@@ -623,6 +623,9 @@ pub fn rejoin(m: &Mod) {
                 m.log("menu: invalid or expired launcher selection");
                 return;
             }
+            // Back into the server the reload left: the choice is not joined
+            // later behind the player's back.
+            Ok(Some(_)) => crate::launch::handled(&m.data_dir()),
             _ => {}
         }
     }

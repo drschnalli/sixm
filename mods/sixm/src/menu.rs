@@ -434,7 +434,7 @@ pub fn open_rebinds(m:&Mod, controls:bool) {
 }
 
 fn set_open(m: &Mod, open: bool) {
-    with(|s| {
+    let dropped = with(|s| {
         if open && !s.open {
             s.classic = false;
             s.directory_opened = Some(Instant::now());
@@ -448,7 +448,6 @@ fn set_open(m: &Mod, open: bool) {
             s.settings_note = None;
         }
         s.offered = true;
-        s.launch = None;
         s.confirm = None;
         if !open {
             s.setup = None;
@@ -457,7 +456,13 @@ fn set_open(m: &Mod, open: bool) {
             s.read = None;
             s.note = None;
         }
+        s.launch.take().is_some()
     });
+    // The player took over before the launcher's choice was joined: a later
+    // reload must not join it behind their back.
+    if dropped {
+        crate::launch::handled(&m.data_dir());
+    }
     if !open {
         crate::directory::close();
         crate::ui::stop_choosing();
@@ -577,14 +582,16 @@ fn submit_name(m: &Mod, input: &str) {
         m.log(&format!("menu: could not save character name: {e}"));
         Some("Could not save that name on this PC.")
     } else {
-        let pending = with(|s| s.setup.take().and_then(|setup| setup.launcher));
+        let pending = with(|s| s.setup.as_mut().and_then(|setup| setup.launcher.take()));
         if let Some(row) = pending {
+            with(|s| s.setup = None);
             // Keep the normal mode switch, protocol and profile-sharing checks.
             choose(m, &row);
         } else if let Some(server) = server {
             begin_join(m, &server);
         } else {
             with(|s| {
+                s.setup = None;
                 s.note = Some(("Name saved. Pick Online or Story Mode.".into(), Tone::Good));
             });
         }
@@ -845,6 +852,10 @@ pub fn tick(m: &Mod) {
     // Offered once: when the world is first seen and no server is joined.
     if !with(|s| s.offered) {
         if connected || m.data_dir().join("no-browser.txt").exists() {
+            if with(|s| s.launch.take().is_some()) {
+                crate::launch::handled(&m.data_dir());
+                m.log("menu: launcher selection not used (already joined, or the startup browser is off)");
+            }
             with(|s| s.offered = true);
         } else if m.seconds() > 5.0
             && world::screen_faded_in(m)
